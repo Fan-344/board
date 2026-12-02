@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Board</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --fg:#16181d; --mut:#6b7280; --line:#d9dce3; --acc:#2563eb; --err:#c0392b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1115; --card:#181b22; --fg:#e8eaf0; --mut:#9aa1ad; --line:#2b303b; --acc:#5b8cff; --err:#ff7a6b; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--fg); display: flex; align-items: center; justify-content: center;
+         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", sans-serif; padding: 16px; }
+  form { width: 100%; max-width: 340px; background: var(--card); border: 1px solid var(--line);
+         border-radius: 16px; padding: 28px 22px 22px; }
+  .lock { font-size: 34px; text-align: center; margin-bottom: 14px; }
+  input[type=password] { width: 100%; font-size: 17px; padding: 12px 14px; border-radius: 10px;
+         border: 1px solid var(--line); background: var(--bg); color: var(--fg); outline: none; }
+  input[type=password]:focus { border-color: var(--acc); }
+  label { display: flex; align-items: center; gap: 8px; margin: 14px 2px; color: var(--mut); font-size: 14px; }
+  button { width: 100%; font-size: 16px; font-weight: 600; padding: 12px; border: 0; border-radius: 10px;
+         background: var(--acc); color: #fff; }
+  button:disabled { opacity: .6; }
+  #msg { min-height: 1.5em; margin: 12px 2px 0; font-size: 14px; color: var(--mut); text-align: center; }
+  #msg.err { color: var(--err); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<form id="f" hidden autocomplete="on">
+  <div class="lock">🔒</div>
+  <input type="text" name="username" value="board" autocomplete="username" hidden>
+  <input id="pw" type="password" name="password" autocomplete="current-password" placeholder="密碼" required>
+  <label><input id="rem" type="checkbox" checked> 記住這台裝置</label>
+  <button id="go" type="submit">解鎖</button>
+  <p id="msg"></p>
+</form>
+<script>
+const CFG = { salt: 'ccc44b5e00d37bc1258eac3d0e09b0c6', iter: 600000, app: 'app.enc' };
+const $ = id => document.getElementById(id);
+const b64d = s => Uint8Array.from(atob(s.replace(/\s/g, '')), c => c.charCodeAt(0));
+const b64e = u => btoa(String.fromCharCode.apply(null, u));
+const hexd = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16));
+const store = {
+  get() { try { return sessionStorage.getItem('rk') || localStorage.getItem('rk'); } catch (e) { return null; } },
+  set(k, keep) { try { sessionStorage.setItem('rk', k); if (keep) localStorage.setItem('rk', k); } catch (e) {} },
+  clear() { try { sessionStorage.removeItem('rk'); localStorage.removeItem('rk'); } catch (e) {} },
+};
+function say(t, err) { const m = $('msg'); m.textContent = t || ''; m.className = err ? 'err' : ''; }
+
+async function deriveKey(pw) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: hexd(CFG.salt), iterations: CFG.iter }, base, 256);
+  return b64e(new Uint8Array(bits));
+}
+async function fetchApp() {
+  const r = await fetch(CFG.app, { cache: 'no-cache' });
+  if (!r.ok) throw new Error('net');
+  return r.text();
+}
+async function decrypt(keyB64, text) {
+  const raw = b64d(text);
+  if (raw[0] !== 65 || raw[1] !== 68 || raw[2] !== 49) throw new Error('fmt');
+  const key = await crypto.subtle.importKey('raw', b64d(keyB64), 'AES-GCM', false, ['decrypt']);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(3, 15) }, key, raw.slice(15));
+  return new TextDecoder().decode(pt);
+}
+function launch(html, keyB64) {
+  const inject = '<script>window.RELAY_KEY=' + JSON.stringify(keyB64) + ';<\/script>';
+  const i = html.indexOf('<head>');
+  html = i >= 0 ? html.slice(0, i + 6) + inject + html.slice(i + 6) : inject + html;
+  document.open(); document.write(html); document.close();
+}
+// 回傳 'ok' | 'bad'（金鑰不對）| 'net'（抓不到資料）
+async function tryOpen(keyB64, onOk) {
+  let text;
+  try { text = await fetchApp(); } catch (e) { return 'net'; }
+  let html;
+  try { html = await decrypt(keyB64, text); } catch (e) { return 'bad'; }
+  if (onOk) onOk();
+  launch(html, keyB64);
+  return 'ok';
+}
+
+(async function init() {
+  if (location.hash === '#lock') { store.clear(); history.replaceState(null, '', location.pathname); }
+  if (!(window.crypto && crypto.subtle)) { $('f').hidden = false; say('此瀏覽器不支援加密功能（需 HTTPS）', true); return; }
+  const k = store.get();
+  if (k) {
+    const r = await tryOpen(k);
+    if (r === 'ok') return;
+    if (r === 'bad') { store.clear(); say('密碼已更換，請重新輸入'); }
+    else say('連不上資料來源，請稍後重試', true);
+  }
+  $('f').hidden = false;
+  $('pw').focus();
+})();
+
+$('f').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const btn = $('go');
+  btn.disabled = true; say('解鎖中…');
+  try {
+    const keep = $('rem').checked;
+    const k = await deriveKey($('pw').value);
+    const r = await tryOpen(k, () => store.set(k, keep));
+    if (r === 'ok') return;
+    say(r === 'bad' ? '密碼錯誤' : '連不上資料來源，請稍後重試', true);
+  } catch (e) { say('解鎖失敗：' + e.message, true); }
+  btn.disabled = false;
+});
+</script>
+</body>
+</html>
